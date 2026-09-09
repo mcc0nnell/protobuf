@@ -216,8 +216,13 @@ std::pair<const char*, bool> EpsCopyInputStream::DoneFallback(int overrun,
   return {p, false};
 }
 
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic error "-Wunsafe-buffer-usage"
+#endif
+
 const char* EpsCopyInputStream::SkipFallback(const char* ptr, int size) {
-  return AppendSize(ptr, size, [](const char* /*p*/, int /*s*/) {});
+  return AppendSize(ptr, size, [](absl::string_view) {});
 }
 
 const char* EpsCopyInputStream::ReadStringFallback(const char* ptr, int size,
@@ -229,8 +234,9 @@ const char* EpsCopyInputStream::ReadStringFallback(const char* ptr, int size,
     // malicious payloads making protobuf hold on to a lot of memory.
     str->reserve(str->size() + std::min<int>(size, kSafeStringSize));
   }
-  return AppendSize(ptr, size,
-                    [str](const char* p, int s) { str->append(p, s); });
+  return AppendSize(ptr, size, [str](absl::string_view chunk) {
+    str->append(chunk.data(), chunk.size());
+  });
 }
 
 const char* EpsCopyInputStream::ReadArray(const char* ptr,
@@ -244,12 +250,17 @@ const char* EpsCopyInputStream::ReadArray(const char* ptr,
 
 const char* EpsCopyInputStream::ReadArrayFallback(const char* ptr,
                                                   absl::Span<char> out) {
-  char* dst = out.data();
-  return AppendSize(ptr, out.size(), [&dst](const char* p, int s) {
-    memcpy(dst, p, s);
-    dst += s;
+  absl::Span<char> remaining = out;
+  return AppendSize(ptr, out.size(), [&remaining](absl::string_view chunk) {
+    ABSL_DCHECK_LE(chunk.size(), remaining.size());
+    memcpy(remaining.data(), chunk.data(), chunk.size());
+    remaining = remaining.subspan(chunk.size());
   });
 }
+
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
 
 namespace {
 
@@ -362,8 +373,8 @@ const char* EpsCopyInputStream::VerifyUTF8Fallback(const char* ptr,
   // Copied the implementation of CordIsValid().
   LeftoverBuffer leftover;
 
-  ptr = AppendSize(ptr, size, [&leftover](const char* p, int s) -> bool {
-    return IsViewValidUTF8WithLeftover({p, static_cast<size_t>(s)}, leftover);
+  ptr = AppendSize(ptr, size, [&leftover](absl::string_view chunk) -> bool {
+    return IsViewValidUTF8WithLeftover(chunk, leftover);
   });
   return leftover.empty() ? ptr : nullptr;
 }
@@ -377,8 +388,9 @@ const char* EpsCopyInputStream::AppendStringFallback(const char* ptr, int size,
     // malicious payloads making protobuf hold on to a lot of memory.
     str->reserve(str->size() + std::min<int>(size, kSafeStringSize));
   }
-  return AppendSize(ptr, size,
-                    [str](const char* p, int s) { str->append(p, s); });
+  return AppendSize(ptr, size, [str](absl::string_view chunk) {
+    str->append(chunk.data(), chunk.size());
+  });
 }
 
 const char* EpsCopyInputStream::ReadCordFallback(const char* ptr, int size,
@@ -388,8 +400,8 @@ const char* EpsCopyInputStream::ReadCordFallback(const char* ptr, int size,
       *cord = absl::string_view(ptr, size);
       return ptr + size;
     }
-    return AppendSize(ptr, size, [cord](const char* p, int s) {
-      cord->Append(absl::string_view(p, s));
+    return AppendSize(ptr, size, [cord](absl::string_view chunk) {
+      cord->Append(chunk);
     });
   }
   int new_limit = buffer_end_ - ptr + limit_;
@@ -790,6 +802,11 @@ const char* UnknownFieldParse(uint32_t tag, std::string* unknown,
   return FieldParser(tag, field_parser, ptr, ctx);
 }
 
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic error "-Wunsafe-buffer-usage"
+#endif
+
 const char* EpsCopyInputStream::ReadMicroStringFallback(const char* ptr,
                                                         int size,
                                                         MicroString& str,
@@ -797,14 +814,13 @@ const char* EpsCopyInputStream::ReadMicroStringFallback(const char* ptr,
                                                         Arena* arena) {
   str.SetInChunks(
       size, arena,
-      [&](auto append) {
-        ptr = AppendSize(ptr, size, [&](const char* p, int s) {
-          append(absl::string_view(p, s));
-        });
-      },
+      [&](auto append) { ptr = AppendSize(ptr, size, append); },
       inline_capacity);
   return ptr;
 }
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
 
 int CountVarintsAssumingLargeArray(const char* ptr, const char* end) {
   // The number of varints is the number of bytes with the highest bit clear.

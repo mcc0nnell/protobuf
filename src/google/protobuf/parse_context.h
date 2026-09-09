@@ -267,7 +267,7 @@ class PROTOBUF_EXPORT EpsCopyInputStream {
   [[nodiscard]] const char* ReadChunkAndCallback(const char* ptr, int size,
                                                  FuncT&& callback) {
     if (CanReadFromPtr(size, ptr)) {
-      callback(ptr, size);
+      callback(absl::string_view(ptr, static_cast<size_t>(size)));
       return ptr + size;
     }
     return AppendSize(ptr, size, callback);
@@ -618,17 +618,18 @@ class PROTOBUF_EXPORT EpsCopyInputStream {
   const char* AppendSize(const char* ptr, uint32_t size, const A& append) {
     // Some append functions may return false to bail out early.
     constexpr bool kCheckReturn =
-        std::is_invocable_r_v<bool, decltype(append), const char*, int>;
+        std::is_invocable_r_v<bool, decltype(append), absl::string_view>;
 
     ABSL_DCHECK_GE(BytesAvailable(ptr), 0);
     uint32_t chunk_size = static_cast<uint32_t>(BytesAvailable(ptr));
     do {
       ABSL_DCHECK_GT(size, chunk_size);
       if (next_chunk_ == nullptr) return nullptr;
+      const absl::string_view chunk(ptr, chunk_size);
       if constexpr (kCheckReturn) {
-        if (!append(ptr, chunk_size)) return nullptr;
+        if (!append(chunk)) return nullptr;
       } else {
-        append(ptr, chunk_size);
+        append(chunk);
       }
       ptr += chunk_size;
       size -= chunk_size;
@@ -642,10 +643,11 @@ class PROTOBUF_EXPORT EpsCopyInputStream {
       chunk_size = BytesAvailable(ptr);
     } while (size > chunk_size);
 
+    const absl::string_view chunk(ptr, size);
     if constexpr (kCheckReturn) {
-      if (!append(ptr, size)) return nullptr;
+      if (!append(chunk)) return nullptr;
     } else {
-      append(ptr, size);
+      append(chunk);
     }
     return ptr + size;
   }
@@ -660,20 +662,21 @@ class PROTOBUF_EXPORT EpsCopyInputStream {
     if (ptr - buffer_end_ > limit_) return nullptr;
     while (limit_ > kSlopBytes) {
       size_t chunk_size = BytesAvailable(ptr);
-      append(ptr, chunk_size);
+      append(absl::string_view(ptr, chunk_size));
       ptr = Next();
       if (ptr == nullptr) return limit_end_;
       ptr += kSlopBytes;
     }
     auto end = buffer_end_ + limit_;
     ABSL_DCHECK(end >= ptr);
-    append(ptr, end - ptr);
+    append(absl::string_view(ptr, static_cast<size_t>(end - ptr)));
     return end;
   }
 
   [[nodiscard]] const char* AppendString(const char* ptr, std::string* str) {
-    return AppendUntilEnd(
-        ptr, [str](const char* p, ptrdiff_t s) { str->append(p, s); });
+    return AppendUntilEnd(ptr, [str](absl::string_view chunk) {
+      str->append(chunk.data(), chunk.size());
+    });
   }
   friend class ImplicitWeakMessage;
 
