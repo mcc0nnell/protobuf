@@ -140,42 +140,57 @@ bool EpsCopyInputStream::ParseEndsInSlopRegion(int overrun, int depth) {
                              kSlopBytes, depth);
 }
 
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic error "-Wunsafe-buffer-usage"
+#endif
 const char* EpsCopyInputStream::NextBuffer(int overrun, int depth) {
+  const absl::Span<char> patch = absl::MakeSpan(patch_buffer_);
   if (next_chunk_ == nullptr) return nullptr;  // We've reached end of stream.
-  if (next_chunk_ != patch_buffer_) {
+  if (next_chunk_ != patch.data()) {
     ABSL_DCHECK(size_ > kSlopBytes);
-    // The chunk is large enough to be used directly
-    buffer_end_ = next_chunk_ + size_ - kSlopBytes;
-    auto res = next_chunk_;
-    next_chunk_ = patch_buffer_;
+    // The chunk is large enough to be used directly. Keep its extent attached
+    // while deriving the point where the slop region begins.
+    const absl::Span<const char> next(next_chunk_, static_cast<size_t>(size_));
+    buffer_end_ = next.subspan(next.size() - kSlopBytes).data();
+    const char* res = next.data();
+    next_chunk_ = patch.data();
     if (aliasing_ == kOnPatch) aliasing_ = kNoDelta;
     return res;
   }
   // Move the slop bytes of previous buffer to start of the patch buffer.
   // Note we must use memmove because the previous buffer could be part of
   // patch_buffer_.
-  std::memmove(patch_buffer_, buffer_end_, kSlopBytes);
+  const absl::Span<const char> previous_slop(buffer_end_, kSlopBytes);
+  std::memmove(patch.data(), previous_slop.data(), previous_slop.size());
   if (overall_limit_ > 0 &&
       (depth < 0 || !ParseEndsInSlopRegion(overrun, depth))) {
     const void* data;
     // ZeroCopyInputStream indicates Next may return 0 size buffers. Hence
     // we loop.
     while (StreamNext(&data)) {
-      if (size_ > kSlopBytes) {
-        // We got a large chunk
-        std::memcpy(patch_buffer_ + kSlopBytes, data, kSlopBytes);
-        next_chunk_ = static_cast<const char*>(data);
-        buffer_end_ = patch_buffer_ + kSlopBytes;
-        if (aliasing_ >= kNoDelta) aliasing_ = kOnPatch;
-        return patch_buffer_;
-      } else if (size_ > 0) {
-        std::memcpy(patch_buffer_ + kSlopBytes, data, size_);
-        next_chunk_ = patch_buffer_;
-        buffer_end_ = patch_buffer_ + size_;
-        if (aliasing_ >= kNoDelta) aliasing_ = kOnPatch;
-        return patch_buffer_;
+      if (size_ <= 0) {
+        ABSL_DCHECK_EQ(size_, 0);
+        continue;
       }
-      ABSL_DCHECK(size_ == 0) << size_;
+      const absl::Span<const char> next(static_cast<const char*>(data),
+                                        static_cast<size_t>(size_));
+      const absl::Span<char> patch_tail = patch.subspan(kSlopBytes);
+      if (next.size() > kSlopBytes) {
+        // We got a large chunk.
+        const auto head = next.first(kSlopBytes);
+        std::memcpy(patch_tail.data(), head.data(), head.size());
+        next_chunk_ = next.data();
+        buffer_end_ = patch_tail.data();
+        if (aliasing_ >= kNoDelta) aliasing_ = kOnPatch;
+        return patch.data();
+      } else {
+        std::memcpy(patch_tail.data(), next.data(), next.size());
+        next_chunk_ = patch.data();
+        buffer_end_ = patch.subspan(next.size()).data();
+        if (aliasing_ >= kNoDelta) aliasing_ = kOnPatch;
+        return patch.data();
+      }
     }
     overall_limit_ = 0;  // Next failed, no more needs for next
   }
@@ -187,13 +202,16 @@ const char* EpsCopyInputStream::NextBuffer(int overrun, int depth) {
     // array. This guarantees string_view's are always aliased if parsed from
     // an array.
     aliasing_ = reinterpret_cast<std::uintptr_t>(buffer_end_) -
-                reinterpret_cast<std::uintptr_t>(patch_buffer_);
+                reinterpret_cast<std::uintptr_t>(patch.data());
   }
   next_chunk_ = nullptr;
-  buffer_end_ = patch_buffer_ + kSlopBytes;
+  buffer_end_ = patch.subspan(kSlopBytes).data();
   size_ = 0;
-  return patch_buffer_;
+  return patch.data();
 }
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
 
 const char* EpsCopyInputStream::Next() {
   ABSL_DCHECK(limit_ > kSlopBytes);
